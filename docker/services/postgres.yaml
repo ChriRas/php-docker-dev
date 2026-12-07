@@ -1,0 +1,32 @@
+# Database: PostgreSQL. In the containers host "db", port 5432; from your machine DB_PORT.
+# User "app" is also the superuser (POSTGRES_USER).
+services:
+  php:
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:${DB_VERSION:-19}-alpine
+    ports:
+      - "${DB_PORT:-5433}:5432"
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8"
+    # queries over 500 ms end up in the log (./dc slowlog)
+    command: ["postgres", "-c", "log_min_duration_statement=500"]
+    volumes:
+      # since PostgreSQL 18, PGDATA lives in a version-specific subdirectory
+      - db-data:/var/lib/postgresql
+      - ./db-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # via TCP: during the first initialization PostgreSQL only listens on the socket
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "app", "-d", "app"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+
+volumes:
+  db-data:

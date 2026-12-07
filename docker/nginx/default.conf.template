@@ -1,0 +1,33 @@
+# Front controller for Symfony, Laravel, CakePHP, TYPO3 and plain PHP
+# DOCROOT comes from docker/.env (public | webroot | .)
+server {
+    listen 80;
+    server_name _;
+    root /var/www/html/${DOCROOT};
+    index index.php index.html;
+    client_max_body_size 64m;
+
+    # Resolve the PHP container only per request – nginx also starts while php is still missing
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    set $php_upstream php:9000;
+
+    location / {
+        try_files $uri $uri/ /index.php$is_args$args;
+    }
+
+    location ~ \.php$ {
+        try_files $fastcgi_script_name =404;
+        fastcgi_pass $php_upstream;
+        fastcgi_split_path_info ^(.+\.php)(/.*)$;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
+        fastcgi_param DOCUMENT_ROOT $realpath_root;
+        fastcgi_read_timeout 300s;
+        fastcgi_buffers 16 32k;
+        fastcgi_buffer_size 64k;
+    }
+
+    location ~ /\.(?!well-known) {
+        deny all;
+    }
+}

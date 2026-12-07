@@ -1,0 +1,6 @@
+# Mailpit: catches all mail (SMTP mailpit:1025), web UI on MAILPIT_PORT
+services:
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "${MAILPIT_PORT:-8025}:8025"

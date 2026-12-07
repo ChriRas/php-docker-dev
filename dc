@@ -1,0 +1,194 @@
+#!/usr/bin/env sh
+# Shortcuts for the Docker environment in the docker/ directory (created by php-docker-dev/setup).
+# Framework shortcuts (console, artisan, cake, typo3, magento): only the one for this project's
+# stack is here – setup drops the others (lines tagged #@<command> in the php-docker-dev template).
+# Anything that is not a shortcut here goes to "docker compose" unchanged:
+#   ./dc ps · ./dc down -v · ./dc logs php
+set -e
+DIR="$(cd "$(dirname "$0")" && pwd)"
+ENV_FILE="$DIR/docker/.env"
+
+[ -f "$ENV_FILE" ] || { echo "Missing: docker/.env – create the environment with php-docker-dev/setup." >&2; exit 1; }
+
+# Base file + all building blocks (compose.mariadb.yaml, compose.mailpit.yaml, …)
+files="$DIR/docker/compose.yaml"
+for f in "$DIR"/docker/compose.*.yaml; do
+    [ -e "$f" ] && files="$files:$f"
+done
+export COMPOSE_FILE="$files"
+
+dc() { docker compose --env-file "$ENV_FILE" "$@"; }
+
+# Read a value from docker/.env
+val() { grep "^$1=" "$ENV_FILE" | tail -n 1 | cut -d= -f2-; }
+
+# Set a value in docker/.env (add it if missing)
+set_val() {
+    if grep -q "^$1=" "$ENV_FILE"; then
+        sed "s|^$1=.*|$1=$2|" "$ENV_FILE" > "$ENV_FILE.tmp" && mv "$ENV_FILE.tmp" "$ENV_FILE"
+    else
+        echo "$1=$2" >> "$ENV_FILE"
+    fi
+}
+
+DB_ENGINE="$(val DB_ENGINE)"
+
+no_db() { echo "No database server in this project (DB_ENGINE=${DB_ENGINE:-none})." >&2; exit 1; }
+
+cmd="${1:-help}"
+[ $# -gt 0 ] && shift
+
+# Composer cache shared by all projects (external in compose.yaml)
+case "$cmd" in
+    start|up|build|run|create)
+        docker volume inspect php-docker-dev-composer-cache >/dev/null 2>&1 \
+            || docker volume create php-docker-dev-composer-cache >/dev/null ;;
+esac
+
+case "$cmd" in
+    start)    dc up -d --build "$@" ;;
+    stop)     dc stop "$@" ;;
+    restart)  dc restart "$@" ;;
+    sh|bash)  dc exec php bash ;;
+    root)     dc exec -u root php bash ;;
+    php)      dc exec php php "$@" ;;
+    composer) dc exec php composer "$@" ;;
+    console)  dc exec php php bin/console "$@" ;;   #@console
+    artisan)  dc exec php php artisan "$@" ;;   #@artisan
+    cake)     dc exec php bin/cake "$@" ;;   #@cake
+    typo3)    dc exec php vendor/bin/typo3 "$@" ;;   #@typo3
+    magento)  dc exec php bin/magento "$@" ;;   #@magento
+    test)     dc exec php vendor/bin/phpunit "$@" ;;
+    stan)     dc exec php vendor/bin/phpstan analyse "$@" ;;
+
+    db)
+        case "$DB_ENGINE" in
+            mariadb)  dc exec db mariadb -uapp -papp app "$@" ;;
+            mysql)    dc exec db mysql -uapp -papp app "$@" ;;
+            postgres) dc exec db psql -U app app "$@" ;;
+            sqlite)   dc exec php sqlite3 "$(val SQLITE_FILE)" "$@" ;;
+            *)        no_db ;;
+        esac
+        ;;
+    rootdb)
+        case "$DB_ENGINE" in
+            mariadb)  dc exec db mariadb -uroot -proot "$@" ;;
+            mysql)    dc exec db mysql -uroot -proot "$@" ;;
+            postgres) dc exec db psql -U app postgres "$@" ;;
+            sqlite)   dc exec php sqlite3 "$(val SQLITE_FILE)" "$@" ;;
+            *)        no_db ;;
+        esac
+        ;;
+    import)
+        file="${1:?Specify a file: ./dc import dump.sql[.gz]}"
+        case "$DB_ENGINE" in
+            mariadb)  client="mariadb -uroot -proot app" ;;
+            mysql)    client="mysql -uroot -proot app" ;;
+            postgres) client="psql -q -U app app" ;;
+            sqlite)   client="" ;;
+            *)        no_db ;;
+        esac
+        if [ "$DB_ENGINE" = sqlite ]; then
+            target="$(val SQLITE_FILE)"
+            case "$file" in
+                *.gz) gunzip -c "$file" | dc exec -T php sqlite3 "$target" ;;
+                *)    dc exec -T php sqlite3 "$target" < "$file" ;;
+            esac
+        else
+            case "$file" in
+                *.gz) gunzip -c "$file" | dc exec -T db $client ;;
+                *)    dc exec -T db $client < "$file" ;;
+            esac
+        fi
+        ;;
+    export)
+        out="${1:-dump.sql}"
+        case "$DB_ENGINE" in
+            mariadb)  dc exec -T db mariadb-dump -uroot -proot --single-transaction app > "$out" ;;
+            mysql)    dc exec -T db mysqldump -uroot -proot --single-transaction app > "$out" ;;
+            postgres) dc exec -T db pg_dump -U app app > "$out" ;;
+            sqlite)   dc exec -T php sqlite3 "$(val SQLITE_FILE)" .dump > "$out" ;;
+            *)        no_db ;;
+        esac
+        echo "Saved: $out"
+        ;;
+    slowlog)
+        case "$DB_ENGINE" in
+            mariadb|mysql) dc exec db tail -n 50 /var/lib/mysql/slow.log ;;
+            postgres)      dc logs --no-log-prefix db 2>&1 | grep 'duration:' | tail -n 50 ;;
+            *)             echo "The slow query log only exists for MariaDB, MySQL and PostgreSQL." >&2; exit 1 ;;
+        esac
+        ;;
+
+    xdebug)
+        mode="${1:-on}"
+        case "$mode" in
+            off)
+                set_val PHP_TARGET dev
+                set_val XDEBUG_MODE off
+                ;;
+            on|debug|coverage|profile|trace|develop|*,*)
+                [ "$mode" = on ] && mode=debug
+                set_val PHP_TARGET debug
+                set_val XDEBUG_MODE "$mode"
+                ;;
+            *)
+                echo "Usage: ./dc xdebug on|off|debug|coverage|profile" >&2; exit 1 ;;
+        esac
+        # Image with or without Xdebug (usually seconds from the cache), restart php
+        dc up -d --build php
+        echo "Xdebug: $(val XDEBUG_MODE) (image target: $(val PHP_TARGET))"
+        ;;
+
+    logs)     dc logs -f "$@" ;;
+    url)      echo "http://localhost:$(val WEB_PORT)" ;;
+    info)
+        echo "Project:    $(val PROJECT_NAME)  ($(val FRAMEWORK))"
+        echo "PHP:        $(val PHP_VERSION), target $(val PHP_TARGET), Xdebug $(val XDEBUG_MODE)"
+        echo "Web:        http://localhost:$(val WEB_PORT)   (docroot: $(val DOCROOT))"
+        case "$DB_ENGINE" in
+            mariadb|mysql|postgres)
+                echo "Database:   $DB_ENGINE $(val DB_VERSION) – container host db, from your machine localhost:$(val DB_PORT), app/app, tests: app_test" ;;
+            sqlite)
+                echo "Database:   SQLite – $(val SQLITE_FILE)" ;;
+            *)  echo "Database:   none" ;;
+        esac
+        for f in "$DIR"/docker/compose.*.yaml; do
+            [ -e "$f" ] || continue
+            name="$(basename "$f" .yaml)"; name="${name#compose.}"
+            case "$name" in
+                mailpit)    echo "Mailpit:    http://localhost:$(val MAILPIT_PORT)  (SMTP mailpit:1025)" ;;
+                redis)      echo "Redis:      redis:6379" ;;
+                opensearch) echo "OpenSearch: opensearch:9200" ;;
+            esac
+        done
+        ;;
+
+    help|-h|--help)
+        cat <<'EOF'
+./dc start              build and start the containers
+./dc stop               stop the containers
+./dc info               summary: versions, addresses, credentials
+./dc sh                 shell in the PHP container (./dc root: as root)
+./dc composer …         Composer
+./dc php …              php …
+./dc console …          php bin/console … (Symfony, PHP console)   #@console
+./dc artisan …          Laravel:  php artisan …   #@artisan
+./dc cake …             CakePHP:  bin/cake …   #@cake
+./dc typo3 …            TYPO3:    vendor/bin/typo3 …   #@typo3
+./dc magento …          Magento:  bin/magento …   #@magento
+./dc test …             vendor/bin/phpunit …
+./dc stan …             vendor/bin/phpstan analyse …
+./dc db                 database console (user app)
+./dc rootdb             database console as root/superuser
+./dc import f.sql[.gz]  import a dump into database app
+./dc export [f.sql]     export database app
+./dc slowlog            slow queries (> 0.5 s)
+./dc xdebug on|off      Xdebug on/off (also: coverage, profile)
+./dc logs [service]     follow logs
+./dc url                address of the application
+./dc …                  everything else goes to "docker compose" (ps, down -v, …)
+EOF
+        ;;
+    *)        dc "$cmd" "$@" ;;
+esac

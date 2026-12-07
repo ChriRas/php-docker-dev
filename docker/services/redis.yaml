@@ -1,0 +1,4 @@
+# Redis: cache/sessions/queues at redis:6379 (./setup also builds the PHP extension "redis")
+services:
+  redis:
+    image: redis:8-alpine

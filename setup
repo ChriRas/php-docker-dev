@@ -1,0 +1,504 @@
+#!/usr/bin/env bash
+# Creates a PHP development environment (Docker) – asks for stack, PHP version, database,
+# Xdebug and extra services, and optionally installs the framework right away.
+#
+#   ./setup                         interactive
+#   ./setup --help                  all options (for scripts / no prompts)
+#
+# Runs with Bash 3.2 (macOS) and newer.
+set -euo pipefail
+
+KIT="$(cd "$(dirname "$0")" && pwd)"
+STACKS="php symfony laravel cakephp typo3 magento existing"
+ADMIN_PASSWORD="Admin-1234"
+
+# ---------------------------------------------------------------- Options
+OPT_STACK="" OPT_PHP="" OPT_DB="" OPT_DB_VERSION="" OPT_XDEBUG="" OPT_MAIL="" OPT_REDIS=""
+OPT_DIR="" OPT_DOCROOT="" OPT_YES=0 OPT_NO_INSTALL=0 OPT_MAGENTO_REPO="" OPT_FW_VERSION=""
+
+usage() {
+    cat <<EOF
+Usage: ./setup [options]
+
+Without options the script asks for everything. Each option skips the matching question.
+Preselected is always the newest version – the newest LTS where the product has LTS releases.
+
+  --stack NAME        $(echo $STACKS | sed 's/ / | /g')
+  --php VERSION       8.6 | 8.5 | 8.4
+  --fw-version V      only for --stack symfony: 7.4 (LTS, default) | 8 (newest)
+  --db NAME           mariadb | mysql | postgres | sqlite | none
+  --db-version V      e.g. 12.3 (MariaDB), 9.7 (MySQL), 19 (PostgreSQL) – default: newest (LTS)
+  --xdebug yes|no     build the image with Xdebug (switch later: ./dc xdebug on|off)
+  --mail yes|no       add Mailpit
+  --redis yes|no      add Redis (including the PHP extension)
+  --dir DIR           target directory
+  --docroot PATH      only for --stack existing: public | webroot | pub | .
+  --magento-repo R    mirror (Mage-OS mirror, default) | adobe (repo.magento.com, keys required)
+  --no-install        only create and start the environment, no create-project
+  -y, --yes           take the preselected answer for every question not given as an option,
+                      no confirmation of the summary
+  -h, --help          this help
+
+Example:  ./setup --stack cakephp --php 8.6 --db mariadb --xdebug no --mail no --redis no --dir ~/projects/app -y
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --stack)        OPT_STACK="$2"; shift 2 ;;
+        --php)          OPT_PHP="$2"; shift 2 ;;
+        --db)           OPT_DB="$2"; shift 2 ;;
+        --db-version)   OPT_DB_VERSION="$2"; shift 2 ;;
+        --xdebug)       OPT_XDEBUG="$2"; shift 2 ;;
+        --mail)         OPT_MAIL="$2"; shift 2 ;;
+        --redis)        OPT_REDIS="$2"; shift 2 ;;
+        --dir)          OPT_DIR="$2"; shift 2 ;;
+        --docroot)      OPT_DOCROOT="$2"; shift 2 ;;
+        --fw-version)   OPT_FW_VERSION="$2"; shift 2 ;;
+        --magento-repo) OPT_MAGENTO_REPO="$2"; shift 2 ;;
+        --no-install)   OPT_NO_INSTALL=1; shift ;;
+        -y|--yes)       OPT_YES=1; shift ;;
+        -h|--help)      usage; exit 0 ;;
+        *) echo "Unknown option: $1 (see ./setup --help)" >&2; exit 1 ;;
+    esac
+done
+
+# ---------------------------------------------------------------- Helpers
+fail() { echo "Error: $*" >&2; exit 1; }
+contains() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
+yes_no() { case "$1" in y|Y|yes|1|true) echo yes ;; n|N|no|0|false) echo no ;; *) return 1 ;; esac; }
+
+# Read an answer – with -y the default is taken without asking. ask "Prompt" <default> → ANSWER
+ask() {
+    if [ "$OPT_YES" = 1 ]; then
+        echo "$1 $2"
+        ANSWER="$2"
+    else
+        read -r -p "$1 " ANSWER
+    fi
+}
+
+# Numbered menu. choose "Question" <default no.> "value|description" … → result in CHOICE
+choose() {
+    local question="$1" default="$2" answer opt i
+    shift 2
+    echo
+    echo "$question"
+    i=1
+    for opt in "$@"; do
+        printf '  %d) %s\n' "$i" "${opt#*|}"
+        i=$((i + 1))
+    done
+    while true; do
+        ask "Choice [$default]:" "$default"; answer="$ANSWER"
+        answer="${answer:-$default}"
+        if [[ "$answer" =~ ^[0-9]+$ ]] && [ "$answer" -ge 1 ] && [ "$answer" -le $# ]; then
+            opt="${!answer}"
+            CHOICE="${opt%%|*}"
+            return
+        fi
+        echo "  Please enter a number from 1 to $#."
+    done
+}
+
+# Yes/no question. ask_yes_no "Question" yes|no → result in CHOICE (yes|no)
+ask_yes_no() {
+    local question="$1" default="$2" hint answer
+    [ "$default" = yes ] && hint="Y/n" || hint="y/N"
+    while true; do
+        ask "$question [$hint]:" "$default"; answer="$ANSWER"
+        answer="${answer:-$default}"
+        if CHOICE="$(yes_no "$answer")"; then return; fi
+        echo "  Please answer y or n."
+    done
+}
+
+# Port free? (Bash /dev/tcp: works on macOS and Linux without lsof)
+port_free() { ! (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+free_port() {
+    local p="$1"
+    while ! port_free "$p"; do p=$((p + 1)); done
+    echo "$p"
+}
+
+has_service() { contains "$SERVICES" "$1"; }
+
+db_label() {
+    case "$1" in
+        mariadb)  echo "MariaDB" ;;
+        mysql)    echo "MySQL" ;;
+        postgres) echo "PostgreSQL" ;;
+        sqlite)   echo "SQLite – a real database, stored in the file .data/app.sqlite (no extra container)" ;;
+        none)     echo "no database – no container, no DATABASE_URL" ;;
+    esac
+}
+
+# Create a Composer project inside the container and move it into the project.
+# create-project needs an empty directory – so install into a subdirectory first,
+# then rename (same file system: fast, even for Magento).
+create_project() {
+    ./dc exec -e COMPOSER_PROCESS_TIMEOUT=2000 php \
+        composer create-project --no-interaction --prefer-dist "$@" .create-project
+    ./dc exec php sh -c '
+        set -e
+        cd .create-project
+        for f in * .[!.]* ..?*; do
+            [ -e "$f" ] || continue
+            if [ -e "../$f" ]; then echo "Aborted: $f already exists in the project" >&2; exit 1; fi
+            mv "$f" ../
+        done
+        cd .. && rmdir .create-project'
+}
+
+# ---------------------------------------------------------------- Requirements
+command -v docker >/dev/null || fail "docker not found."
+docker compose version >/dev/null 2>&1 || fail "\"docker compose\" (v2) not found."
+docker info >/dev/null 2>&1 || fail "Docker is not running (start Docker Desktop / OrbStack)."
+
+echo "php-docker-dev – new PHP development environment"
+echo "================================================"
+
+# ---------------------------------------------------------------- 1. Stack
+if [ -z "$OPT_STACK" ]; then
+    opts=()
+    for s in $STACKS; do
+        # shellcheck source=/dev/null
+        STACK_TITLE=""; . "$KIT/stacks/$s.sh"
+        opts+=("$s|$STACK_TITLE")
+    done
+    choose "Which stack?" 1 "${opts[@]}"
+    STACK="$CHOICE"
+else
+    contains "$STACKS" "$OPT_STACK" || fail "Unknown stack: $OPT_STACK ($STACKS)"
+    STACK="$OPT_STACK"
+fi
+# shellcheck source=/dev/null
+STACK_ASK_DOCROOT=0; STACK_VERSIONS=(); . "$KIT/stacks/$STACK.sh"
+FRAMEWORK="$STACK"; [ "$STACK" = existing ] && FRAMEWORK=php
+
+# ---------------------------------------------------------------- 2. PHP
+if [ -z "$OPT_PHP" ]; then
+    opts=()
+    for v in $STACK_PHPS; do
+        case "$v" in
+            8.6) opts+=("8.6|PHP 8.6 (newest – Xdebug and Redis only as pre-releases)") ;;
+            8.5) opts+=("8.5|PHP 8.5") ;;
+            8.4) opts+=("8.4|PHP 8.4 (most widely supported)") ;;
+        esac
+    done
+    choose "PHP version?" 1 "${opts[@]}"
+    PHP_VERSION="$CHOICE"
+else
+    contains "$STACK_PHPS" "$OPT_PHP" || fail "PHP $OPT_PHP does not fit $STACK (possible: $STACK_PHPS)"
+    PHP_VERSION="$OPT_PHP"
+fi
+
+# ---------------------------------------------------------------- 2b. Framework version (only stacks with a choice)
+FW_VERSION=""
+if [ ${#STACK_VERSIONS[@]} -gt 0 ]; then
+    if [ -n "$OPT_FW_VERSION" ]; then
+        FW_VERSION="$OPT_FW_VERSION"
+    else
+        choose "Framework version?" 1 "${STACK_VERSIONS[@]}"
+        FW_VERSION="$CHOICE"
+    fi
+fi
+
+# ---------------------------------------------------------------- 3. Database
+if [ -z "$OPT_DB" ]; then
+    opts=()
+    for d in $STACK_DBS; do opts+=("$d|$(db_label "$d")"); done
+    choose "Database?" 1 "${opts[@]}"
+    DB_ENGINE="$CHOICE"
+else
+    contains "$STACK_DBS" "$OPT_DB" || fail "Database $OPT_DB does not fit $STACK (possible: $STACK_DBS)"
+    DB_ENGINE="$OPT_DB"
+fi
+
+DB_VERSION=""
+case "$DB_ENGINE" in
+    # newest first; MariaDB/MySQL: LTS releases only (no MariaDB rolling, no MySQL Innovation)
+    mariadb)  versions=("12.3|MariaDB 12.3 LTS (newest LTS)" "11.8|MariaDB 11.8 LTS" "11.4|MariaDB 11.4 LTS") ;;
+    mysql)    versions=("9.7|MySQL 9.7 LTS (newest LTS)" "8.4|MySQL 8.4 LTS") ;;
+    postgres) versions=("19|PostgreSQL 19 (newest)" "18|PostgreSQL 18" "17|PostgreSQL 17") ;;
+    *)        versions=() ;;
+esac
+if [ ${#versions[@]} -gt 0 ]; then
+    if [ -n "$OPT_DB_VERSION" ]; then
+        DB_VERSION="$OPT_DB_VERSION"
+    elif [ -n "$OPT_DB" ]; then
+        DB_VERSION="${versions[0]%%|*}"
+    else
+        choose "Version?" 1 "${versions[@]}"
+        DB_VERSION="$CHOICE"
+    fi
+fi
+
+# ---------------------------------------------------------------- 4. Xdebug
+if [ -n "$OPT_XDEBUG" ]; then
+    XDEBUG="$(yes_no "$OPT_XDEBUG")" || fail "--xdebug yes|no"
+else
+    echo
+    ask_yes_no "With Xdebug (debugger, port 9003)?" no
+    XDEBUG="$CHOICE"
+fi
+
+# ---------------------------------------------------------------- 5. Extra services
+SERVICES="$STACK_SERVICES"
+if [ -n "$OPT_MAIL" ]; then
+    [ "$(yes_no "$OPT_MAIL")" = yes ] && SERVICES="$SERVICES mailpit"
+else
+    ask_yes_no "Mailpit (catches outgoing mail, web UI)?" no
+    [ "$CHOICE" = yes ] && SERVICES="$SERVICES mailpit"
+fi
+if [ -n "$OPT_REDIS" ]; then
+    [ "$(yes_no "$OPT_REDIS")" = yes ] && SERVICES="$SERVICES redis"
+else
+    ask_yes_no "Redis (cache, sessions, queues)?" no
+    [ "$CHOICE" = yes ] && SERVICES="$SERVICES redis"
+fi
+SERVICES="$(echo $SERVICES)"
+
+# ---------------------------------------------------------------- 6. Magento source
+MAGENTO_REPO="${OPT_MAGENTO_REPO:-}"
+if [ "$STACK" = magento ] && [ "$OPT_NO_INSTALL" = 0 ]; then
+    if [ -z "$MAGENTO_REPO" ]; then
+        choose "Where should the Magento packages come from?" 1 \
+            "mirror|Mage-OS mirror – Magento Open Source without Marketplace keys" \
+            "adobe|repo.magento.com – with your own Marketplace keys"
+        MAGENTO_REPO="$CHOICE"
+    fi
+    if [ "$MAGENTO_REPO" = adobe ]; then
+        MAGENTO_PUBLIC_KEY="${MAGENTO_PUBLIC_KEY:-}"; MAGENTO_PRIVATE_KEY="${MAGENTO_PRIVATE_KEY:-}"
+        [ -n "$MAGENTO_PUBLIC_KEY" ] || read -r -p "Public key: " MAGENTO_PUBLIC_KEY
+        [ -n "$MAGENTO_PRIVATE_KEY" ] || { read -r -s -p "Private key: " MAGENTO_PRIVATE_KEY; echo; }
+    fi
+fi
+
+# ---------------------------------------------------------------- 7. Target directory
+if [ -n "$OPT_DIR" ]; then
+    TARGET="$OPT_DIR"
+else
+    echo
+    ask "Target directory [~/projects/$STACK-app]:" "~/projects/$STACK-app"; TARGET="${ANSWER:-~/projects/$STACK-app}"
+fi
+# Expand ~ ourselves (input via read is not expanded by the shell)
+case "$TARGET" in "~") TARGET="$HOME" ;; "~/"*) TARGET="$HOME/${TARGET#\~/}" ;; esac
+
+[ -e "$TARGET/docker/compose.yaml" ] && fail "$TARGET/docker/compose.yaml already exists."
+if [ "$STACK" != existing ] && [ "$OPT_NO_INSTALL" = 0 ] && [ -d "$TARGET" ] \
+   && [ -n "$(ls -A "$TARGET" 2>/dev/null | grep -v '^\.DS_Store$' || true)" ]; then
+    fail "$TARGET is not empty – use the stack \"existing\" for an existing project."
+fi
+
+DOCROOT="$STACK_DOCROOT"
+if [ "$STACK_ASK_DOCROOT" = 1 ]; then
+    if [ -n "$OPT_DOCROOT" ]; then
+        DOCROOT="$OPT_DOCROOT"
+    else
+        guess=public
+        [ -d "$TARGET/webroot" ] && guess=webroot
+        [ -d "$TARGET/pub" ] && guess=pub
+        ask "Docroot (public | webroot | pub | .) [$guess]:" "$guess"; DOCROOT="${ANSWER:-$guess}"
+    fi
+fi
+
+# ---------------------------------------------------------------- Framework shortcuts for ./dc
+# Only the shortcut of the chosen stack ends up in ./dc (TYPO3 gets "typo3", not "artisan").
+# Stack "existing": detected from the files already in the project.
+detect_dc() {
+    local found=""
+    [ -f "$TARGET/bin/console" ] && found="$found console"
+    [ -f "$TARGET/artisan" ] && found="$found artisan"
+    [ -f "$TARGET/bin/cake" ] && found="$found cake"
+    [ -f "$TARGET/bin/magento" ] && found="$found magento"
+    grep -qs '"typo3/cms-core"' "$TARGET/composer.json" && found="$found typo3"
+    echo $found
+}
+DC_COMMANDS="$STACK_DC"; [ "$STACK_DC" = detect ] && DC_COMMANDS="$(detect_dc)"
+
+# Copy the dc template: drop lines tagged #@<command> for other frameworks, strip the tag
+write_dc() {
+    awk -v keep=" $DC_COMMANDS " '
+        match($0, /[ \t]*#@[a-z0-9]+$/) {
+            cmd = substr($0, RSTART)
+            sub(/^[ \t]*#@/, "", cmd)
+            if (index(keep, " " cmd " ") == 0) next
+            $0 = substr($0, 1, RSTART - 1)
+        }
+        { print }' "$KIT/dc" > "$1"
+    chmod +x "$1"
+}
+
+# ---------------------------------------------------------------- Ports, user, name
+WEB_PORT="$(free_port 8080)"
+case "$DB_ENGINE" in
+    postgres)      DB_PORT="$(free_port 5433)" ;;
+    mariadb|mysql) DB_PORT="$(free_port 3307)" ;;
+    *)             DB_PORT="" ;;
+esac
+MAILPIT_PORT=""; has_service mailpit && MAILPIT_PORT="$(free_port 8025)"
+
+# php-fpm does not run as root – use UID/GID 1000 in that case
+HOST_UID="$(id -u)"; HOST_GID="$(id -g)"
+[ "$HOST_UID" = 0 ] && HOST_UID=1000
+[ "$HOST_GID" = 0 ] && HOST_GID=1000
+
+PROJECT_NAME="$(basename "$TARGET" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-' | sed 's/-*$//; s/^[-_]*//')"
+[ -n "$PROJECT_NAME" ] || PROJECT_NAME=app
+
+case "$DB_ENGINE" in
+    mariadb|mysql) DB_DRIVER=mysql ;;
+    postgres)      DB_DRIVER=pgsql ;;
+    sqlite)        DB_DRIVER=sqlite ;;
+    *)             DB_DRIVER=none ;;
+esac
+SQLITE_FILE=""; [ "$DB_ENGINE" = sqlite ] && SQLITE_FILE=".data/app.sqlite"
+
+EXTRA_EXTENSIONS=""; has_service redis && EXTRA_EXTENSIONS="redis"
+if [ "$XDEBUG" = yes ]; then PHP_TARGET=debug; XDEBUG_MODE=debug; else PHP_TARGET=dev; XDEBUG_MODE=off; fi
+
+# ---------------------------------------------------------------- Summary
+echo
+echo "Summary"
+echo "-------"
+echo "  Stack:      $STACK_TITLE${FW_VERSION:+ $FW_VERSION}"
+echo "  PHP:        $PHP_VERSION $( [ "$XDEBUG" = yes ] && echo "with Xdebug" || echo "without Xdebug" ), Composer 2, nginx $(grep -m1 '^NGINX_VERSION' "$KIT/docker/.env.example" | cut -d= -f2)"
+echo "  Database:   $(db_label "$DB_ENGINE") ${DB_VERSION}"
+echo "  Services:   ${SERVICES:-–}"
+echo "  Directory:  $TARGET   (project name: $PROJECT_NAME, docroot: $DOCROOT)"
+echo "  Ports:      web $WEB_PORT${DB_PORT:+, DB $DB_PORT}${MAILPIT_PORT:+, Mailpit $MAILPIT_PORT}"
+dc_list=""; for c in $DC_COMMANDS; do dc_list="${dc_list:+$dc_list, }./dc $c"; done
+echo "  Shortcuts:  ${dc_list:-no framework shortcut} (plus php, composer, test, db, … – ./dc help)"
+[ "$OPT_NO_INSTALL" = 1 ] && echo "  Install:    skipped (--no-install)"
+if [ "$OPT_YES" = 0 ]; then
+    echo
+    ask_yes_no "Create?" yes
+    [ "$CHOICE" = yes ] || { echo "Cancelled."; exit 0; }
+fi
+
+# ---------------------------------------------------------------- Write files
+mkdir -p "$TARGET/docker/php" "$TARGET/docker/nginx"
+TARGET="$(cd "$TARGET" && pwd)"
+
+cp "$KIT/docker/compose.yaml" "$TARGET/docker/"
+cp "$KIT/docker/php/Dockerfile" "$KIT/docker/php/php.ini" "$KIT/docker/php/xdebug.ini" "$TARGET/docker/php/"
+cp "$KIT/docker/nginx/$STACK_NGINX.conf.template" "$TARGET/docker/nginx/default.conf.template"
+write_dc "$TARGET/dc"
+
+case "$DB_ENGINE" in
+    mariadb|mysql|postgres)
+        cp "$KIT/docker/services/$DB_ENGINE.yaml" "$TARGET/docker/compose.$DB_ENGINE.yaml"
+        init="$DB_ENGINE"; [ "$init" = mariadb ] && init=mysql
+        mkdir -p "$TARGET/docker/db-init"
+        cp "$KIT/docker/db-init/$init/"* "$TARGET/docker/db-init/"
+        ;;
+    sqlite)
+        mkdir -p "$TARGET/.data"
+        ;;
+esac
+for s in $SERVICES; do
+    cp "$KIT/docker/services/$s.yaml" "$TARGET/docker/compose.$s.yaml"
+done
+
+{
+    echo "# Generated by php-docker-dev/setup on $(date '+%Y-%m-%d %H:%M') – after changes: ./dc start"
+    echo "PROJECT_NAME=$PROJECT_NAME"
+    echo "FRAMEWORK=$FRAMEWORK"
+    echo "# public (Symfony, Laravel, TYPO3) | webroot (CakePHP) | pub (Magento) | . (plain PHP)"
+    echo "DOCROOT=$DOCROOT"
+    echo "# 8.4 | 8.5 | 8.6"
+    echo "PHP_VERSION=$PHP_VERSION"
+    echo "# dev = without Xdebug, debug = with Xdebug – switch with ./dc xdebug on|off"
+    echo "PHP_TARGET=$PHP_TARGET"
+    echo "# off | debug | coverage | profile (only takes effect with PHP_TARGET=debug)"
+    echo "XDEBUG_MODE=$XDEBUG_MODE"
+    echo "# additional PHP extensions, e.g. \"redis apcu pcov\""
+    echo "EXTRA_EXTENSIONS=\"$EXTRA_EXTENSIONS\""
+    echo "# mariadb | mysql | postgres | sqlite | none"
+    echo "DB_ENGINE=$DB_ENGINE"
+    echo "# PHP driver in the image: mysql | pgsql | sqlite | none"
+    echo "DB_DRIVER=$DB_DRIVER"
+    echo "DB_VERSION=$DB_VERSION"
+    echo "SQLITE_FILE=$SQLITE_FILE"
+    grep -E '^(NGINX_VERSION|OPENSEARCH_VERSION)=' "$KIT/docker/.env.example"
+    echo "# host user – files created in the container belong to you"
+    echo "UID=$HOST_UID"
+    echo "GID=$HOST_GID"
+    echo "WEB_PORT=$WEB_PORT"
+    [ -n "$DB_PORT" ] && echo "DB_PORT=$DB_PORT"
+    [ -n "$MAILPIT_PORT" ] && echo "MAILPIT_PORT=$MAILPIT_PORT"
+} > "$TARGET/docker/.env"
+
+{
+    echo "# Environment in the PHP container – real environment variables take precedence over the .env files of Symfony/Laravel/CakePHP"
+    # serverVersion + charset: DoctrineBundle 3 requires them, CakePHP ignores serverVersion
+    case "$DB_ENGINE" in
+        mariadb)  q="?serverVersion=$DB_VERSION.0-MariaDB&charset=utf8mb4" ;;
+        mysql)    q="?serverVersion=$DB_VERSION.0&charset=utf8mb4" ;;
+        postgres) q="?serverVersion=$DB_VERSION&charset=utf8" ;;
+        *)        q="" ;;
+    esac
+    case "$DB_ENGINE" in
+        mariadb|mysql)
+            echo "DATABASE_URL=mysql://app:app@db:3306/app$q"
+            echo "DATABASE_TEST_URL=mysql://app:app@db:3306/app_test$q"
+            echo "DB_HOST=db"; echo "DB_PORT=3306"
+            echo "DB_DATABASE=app"; echo "DB_USERNAME=app"; echo "DB_PASSWORD=app"
+            ;;
+        postgres)
+            echo "DATABASE_URL=postgres://app:app@db:5432/app$q"
+            echo "DATABASE_TEST_URL=postgres://app:app@db:5432/app_test$q"
+            echo "DB_HOST=db"; echo "DB_PORT=5432"
+            echo "DB_DATABASE=app"; echo "DB_USERNAME=app"; echo "DB_PASSWORD=app"
+            ;;
+        sqlite)
+            echo "DATABASE_URL=sqlite:////var/www/html/.data/app.sqlite"
+            echo "DATABASE_TEST_URL=sqlite:////var/www/html/.data/app_test.sqlite"
+            echo "DB_DATABASE=/var/www/html/.data/app.sqlite"
+            ;;
+    esac
+    has_service mailpit && echo "MAILER_DSN=smtp://mailpit:1025"
+    has_service redis && echo "REDIS_URL=redis://redis:6379"
+    stack_env
+} > "$TARGET/docker/php.env"
+
+# .gitignore: docker/.env contains user IDs and ports of this machine
+add_gitignore() {
+    touch "$TARGET/.gitignore"
+    for line in docker/.env .data/ .create-project/; do
+        grep -qxF -e "$line" -e "/$line" "$TARGET/.gitignore" || echo "$line" >> "$TARGET/.gitignore"
+    done
+}
+
+# ---------------------------------------------------------------- Start + framework
+cd "$TARGET"
+export KIT TARGET STACK PROJECT_NAME DB_ENGINE WEB_PORT ADMIN_PASSWORD DOCROOT FW_VERSION
+./dc start
+
+if [ "$OPT_NO_INSTALL" = 0 ]; then
+    stack_install
+fi
+add_gitignore
+
+# Optional extensions may fail during the build – report honestly what is missing
+missing=""
+wanted="$EXTRA_EXTENSIONS"; [ "$XDEBUG" = yes ] && wanted="$wanted xdebug"
+for ext in $wanted; do
+    ./dc php -r "exit(extension_loaded('$ext') ? 0 : 1);" || missing="$missing $ext"
+done
+
+echo
+echo "================================================"
+echo "Done: $TARGET"
+if [ -n "$missing" ]; then
+    echo
+    echo "WARNING – not in the image:$missing"
+    echo "(The build log shows why; usually the extension is not yet available for PHP $PHP_VERSION.)"
+fi
+echo
+./dc info
+echo
+stack_next
+echo
+echo "All shortcuts: ./dc help"
