@@ -280,3 +280,9 @@ Stack-specific `./dc` (also 2026-12-07): template filtered for every shortcut, e
 Checked in the image: with SQLite, pdo_mysql/pdo_pgsql are missing, with MariaDB pdo_pgsql/gd. Magento gets bcmath, ftp, gd, soap, sockets, xsl and a 2G `memory_limit`, the other stacks 512M.
 
 **Not tested:** Linux and Windows hosts (WSL2), Intel Macs, Magento via repo.magento.com with your own keys, Magento on PHP 8.5 or with MySQL, logging into the TYPO3 and Magento backends in a browser, an Xdebug session with PhpStorm.
+
+---
+
+## License
+
+MIT – see [LICENSE](LICENSE).
